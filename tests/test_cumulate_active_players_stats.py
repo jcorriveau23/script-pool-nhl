@@ -13,7 +13,11 @@ from nhl_helper.data.daily_leaders import (
     SkatersDailyStats,
     SkaterStats,
 )
-from nhl_helper.nhl.cumulate_active_players_stats import SeasonStats, accumulate_day, has_season_started
+from nhl_helper.nhl.cumulate_active_players_stats import (
+    SeasonStats,
+    accumulate_day,
+    has_season_started,
+)
 from nhl_helper.season import SeasonInfo
 
 
@@ -160,3 +164,28 @@ def test_opening_day_morning_does_not_cumulate():
 
 def test_day_after_opening_cumulates():
     assert has_season_started(datetime.date(2026, 9, 30), season_info("2026-9-29"))
+
+
+def test_a_season_row_drops_the_roster_flag():
+    # `active` says whether the player is on a roster today, which is not a
+    # fact about a season he played four years ago. It belongs on the one
+    # `players` document, not on a row per season.
+    stats = SeasonStats()
+    accumulate_day(
+        stats,
+        {},
+        day(
+            "2025-10-07",
+            skaters=[skater(1, goals=2, assists=1)],
+            goalies=[goalie(2, shots=10, saves=9, decision=Decision.W)],
+            played=[1, 2],
+        ),
+    )
+
+    for document in stats.as_season_documents().values():
+        assert "active" not in document
+
+    # Everything else is carried over untouched.
+    assert stats.as_season_documents()[1]["points"] == 3
+    assert stats.as_season_documents()[2]["wins"] == 1
+    assert set(stats.as_documents()[1]) - set(stats.as_season_documents()[1]) == {"active"}

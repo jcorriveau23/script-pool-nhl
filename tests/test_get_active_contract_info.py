@@ -10,6 +10,7 @@ from nhl_helper.nhl.get_active_contract_info import parse_players_array, season_
     [
         (26, 20252026),
         (30, 20292030),
+        (2031, 20302031),
         (0, 0),
         (-1, 0),
     ],
@@ -48,3 +49,22 @@ def test_parse_players_array_reads_the_next_data_payload():
 def test_parse_players_array_raises_when_the_layout_changes():
     with pytest.raises(RuntimeError, match="__NEXT_DATA__"):
         parse_players_array("<html><body><p>nothing here</p></body></html>")
+
+
+def test_parse_players_array_reads_current_html_table():
+    html = """
+    <table>
+      <thead><tr><th>PLAYERS</th><th>POS</th><th>AGE</th><th>CAP HIT</th><th>EXPIRES</th></tr></thead>
+      <tbody><tr>
+        <td><a href="/players/leo-carlsson">Carlsson, Leo</a></td>
+        <td>C</td><td>22</td><td>$18,000,000</td><td>2031</td>
+      </tr></tbody>
+    </table>
+    """
+
+    players = parse_players_array(html)
+
+    assert players[0][0] == "Carlsson, Leo"
+    assert players[0][8] == "22"
+    assert players[0][18] == "180"
+    assert players[0][29] == "2031"

@@ -57,3 +57,38 @@ def get_season_info() -> SeasonInfo:
     response.raise_for_status()
 
     return SeasonInfo(**response.json())
+
+
+@lru_cache(maxsize=1)
+def get_seasons() -> tuple[SeasonInfo, ...]:
+    """
+    Fetch every season on record, oldest first, once per process.
+
+    The backend owns this table for the same reason it owns the current season:
+    a second copy here would be updated once and then drift. The last entry is
+    the current season, so ``get_seasons()[-1]`` and ``get_season_info()`` agree.
+    """
+    settings = get_settings()
+
+    response = requests.get(f"{settings.pool_api_url}/seasons", timeout=settings.request_timeout_seconds)
+    response.raise_for_status()
+
+    return tuple(SeasonInfo(**season) for season in response.json())
+
+
+def get_season(season: int) -> SeasonInfo:
+    """
+    Look up one season's dates by its id, e.g. ``20252026``.
+
+    An unknown id raises rather than returning the current season: cumulating
+    the wrong range would write a season's worth of wrong totals under a
+    heading that looks right.
+    """
+    seasons = get_seasons()
+
+    for known in seasons:
+        if known.season == season:
+            return known
+
+    on_record = ", ".join(str(known.season) for known in seasons)
+    raise ValueError(f"{season} is not a season on record. Known: {on_record}.")
