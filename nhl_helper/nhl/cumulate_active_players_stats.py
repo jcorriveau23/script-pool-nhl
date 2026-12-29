@@ -1,9 +1,17 @@
 """
-Rebuild every player's season totals in `db.players` from the daily leaders.
+Rebuild player season totals from the daily leaders.
 
 The job accumulates raw counting stats first and derives the averages once at
 the end, so a player who only appears on a single day gets the same treatment as
 one who appears every night.
+
+Totals land in two places. `db.players` holds one document per player with the
+*current* season's numbers, which is what every live view reads. Alongside it,
+`db.player_season_stats` holds one row per (player, season), which is what a
+draft held after opening day reads through `GET /players?season=`. Only the
+counting stats are duplicated: who a player is -- his team, age, cap hit and
+contract -- stays on the single `players` document and is always today's, since
+a draft board wants last season's points on this season's roster.
 """
 
 import argparse
@@ -11,10 +19,11 @@ import datetime
 import logging
 
 from pydantic import BaseModel
+from pymongo import UpdateOne
 
 from nhl_helper.data.daily_leaders import Decision, MongoDailyLeaders
 from nhl_helper.db import get_database
-from nhl_helper.season import SeasonInfo, get_season_info
+from nhl_helper.season import SeasonInfo, get_season, get_season_info
 
 
 class SkaterStats(BaseModel):
@@ -57,6 +66,19 @@ class SeasonStats(BaseModel):
 
     def as_documents(self) -> dict[int, dict]:
         return {player_id: stats.model_dump() for player_id, stats in (self.skaters | self.goalies).items()}
+
+    def as_season_documents(self) -> dict[int, dict]:
+        """
+        The same totals without `active`.
+
+        Whether a player is on a roster is true of him today, not of a season he
+        played four years ago, so it belongs on the one `players` document and
+        not on a row per season.
+        """
+        return {
+            player_id: {field: value for field, value in document.items() if field != "active"}
+            for player_id, document in self.as_documents().items()
+        }
 
 
 def accumulate_day(stats: SeasonStats, games_played: dict[int, int], day: MongoDailyLeaders) -> None:
@@ -134,6 +156,49 @@ def update_player_stats(stats: SeasonStats) -> None:
         players.update_one({"id": player_id}, {"$set": document})
 
 
+def write_season_stats(season: int, stats: SeasonStats) -> None:
+    """
+    Record one row per player in `player_season_stats` for `season`.
+
+    Upserted on (id, season), which the backend also holds a unique index on, so
+    a run that is interrupted and started again updates its rows rather than
+    doubling them. Rows are never erased first: a player missing from a rebuild
+    did not play, and a read for that season already answers nulls for him.
+    """
+    documents = stats.as_season_documents()
+
+    if not documents:
+        return
+
+    get_database().player_season_stats.bulk_write(
+        [
+            UpdateOne({"id": player_id, "season": season}, {"$set": document}, upsert=True)
+            for player_id, document in documents.items()
+        ]
+    )
+    logging.info(f"season {season}: {len(documents)} rows written to player_season_stats")
+
+
+def cumulate_season(season: SeasonInfo) -> SeasonStats:
+    """
+    Cumulate one whole season, refusing to come back empty.
+
+    Nothing at all between the dates means the daily job stopped filling
+    `day_leaders`, not that nobody scored. Both callers go on to overwrite what
+    is on record, so an empty result has to stop the run rather than erase it.
+    """
+    stats = parse_all_season_players_stats(season.start_season_date, season.end_season_date)
+    logging.info(f"season {season.season}: {len(stats.skaters)} skaters and {len(stats.goalies)} goalies cumulated")
+
+    if not stats.skaters and not stats.goalies:
+        raise RuntimeError(
+            f"No day_leaders found between {season.start_season_date} and {season.end_season_date}; "
+            "refusing to erase the stats already on record."
+        )
+
+    return stats
+
+
 def has_season_started(today: datetime.date, season: SeasonInfo) -> bool:
     """
     Whether there is at least one completed day of the season to cumulate.
@@ -151,57 +216,51 @@ def has_season_started(today: datetime.date, season: SeasonInfo) -> bool:
 
 def main() -> None:
     """
-    Rebuild the current season's totals, or another range with --start/--end.
+    Rebuild the current season's totals, or backfill past ones with --season.
 
-    The range form is for a draft held once the season is under way: the board
-    is only useful with a full season of numbers on it, so the totals are
-    rebuilt from the season that just ended. Nothing is lost by doing so --
-    `day_leaders` keeps every day of every season, so the scheduled run puts
-    the current totals back the next morning.
+    The default run is the nightly one: it rewrites `players`, which always
+    holds the current season, and records the same totals as this season's row
+    in `player_season_stats`. Naming seasons instead writes only their rows and
+    leaves `players` alone -- a draft held after opening day reads them through
+    `GET /players?season=`, so the live table never has to be faked.
     """
     logging.basicConfig(level=logging.INFO)
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--start", type=datetime.date.fromisoformat, help="First day to cumulate (YYYY-MM-DD).")
-    parser.add_argument("--end", type=datetime.date.fromisoformat, help="Last day to cumulate, inclusive.")
+    parser.add_argument(
+        "--season",
+        type=int,
+        nargs="+",
+        metavar="SEASON",
+        help=(
+            "Season ids to write into player_season_stats, e.g. 20252026. Leaves the `players` collection untouched."
+        ),
+    )
     args = parser.parse_args()
 
-    if (args.start is None) != (args.end is None):
-        parser.error("--start and --end go together: a half-open range would silently cumulate the wrong season.")
+    if args.season:
+        for season_id in args.season:
+            season = get_season(season_id)
+            write_season_stats(season.season, cumulate_season(season))
+        return
 
-    if args.start is None:
-        season = get_season_info()
+    season = get_season_info()
 
-        if not has_season_started(datetime.date.today(), season):
-            logging.info(
-                f"Season {season.season} starts {season.start_season_date} and has no completed days yet; "
-                "leaving the current stats alone."
-            )
-            return
+    if not has_season_started(datetime.date.today(), season):
+        logging.info(
+            f"Season {season.season} starts {season.start_season_date} and has no completed days yet; "
+            "leaving the current stats alone."
+        )
+        return
 
-        start, end = season.start_season_date, season.end_season_date
-    else:
-        # An explicit range is a deliberate rebuild, so the season-window guard
-        # above does not apply: refusing here would block the one call that
-        # exists to put a past season on the board.
-        start, end = args.start, args.end
+    stats = cumulate_season(season)
 
     # Cumulate before erasing, not after: the stats are null between the two
     # calls, and any job that reads a player in that window writes the nulls
     # back. Season-long scan first keeps that window to the writes themselves.
-    stats = parse_all_season_players_stats(start, end)
-    logging.info(f"{len(stats.skaters)} skaters and {len(stats.goalies)} goalies cumulated")
-
-    if not stats.skaters and not stats.goalies:
-        # In season with nothing to show means the daily job stopped filling
-        # `day_leaders`, not that nobody has scored. Erasing here would throw
-        # away the only remaining copy of the totals.
-        raise RuntimeError(
-            f"No day_leaders found between {start} and {end}; refusing to erase the stats already on record."
-        )
-
     erase_player_stats()
     update_player_stats(stats)
+    write_season_stats(season.season, stats)
 
 
 if __name__ == "__main__":

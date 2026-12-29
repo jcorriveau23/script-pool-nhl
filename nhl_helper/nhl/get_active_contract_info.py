@@ -24,10 +24,14 @@ CAP_HIT_UNIT = 100000
 
 def season_id(end_year: int) -> int:
     """
-    Turn a two-digit contract expiration year into a season id (26 -> 20252026).
+    Turn a contract expiration year into a season id (26/2026 -> 20252026).
     """
     if end_year <= 0:
         return 0
+
+    if end_year >= 2000:
+        start = end_year - 1
+        return int(f"20{start % 100:02d}20{end_year % 100:02d}")
 
     start = end_year - 1
     return int(f"20{start:02d}20{end_year:02d}")
@@ -48,16 +52,62 @@ def split_player_name(player_name: str) -> tuple[str, str]:
 
 def parse_players_array(html: str) -> list[list]:
     """
-    Pull the Next.js payload out of the Capwages page.
+    Pull active-player contract data from CapWages.
+
+    The old page embedded the data in __NEXT_DATA__; the current page renders
+    an HTML table instead.
     """
     soup = BeautifulSoup(html, "html.parser")
     script_tag = soup.find("script", {"id": "__NEXT_DATA__"})
 
-    if not isinstance(script_tag, Tag):
-        raise RuntimeError("No __NEXT_DATA__ script on the Capwages page; the layout has probably changed.")
+    if isinstance(script_tag, Tag):
+        data = json.loads(script_tag.get_text())
+        return data["props"]["pageProps"]["playersArray"]
 
-    data = json.loads(script_tag.get_text())
-    return data["props"]["pageProps"]["playersArray"]
+    table = soup.find("table")
+    if not isinstance(table, Tag):
+        raise RuntimeError(
+            "No __NEXT_DATA__ payload or active-player table found on the CapWages page; "
+            "the layout has probably changed."
+        )
+
+    header = table.find("tr")
+    if not isinstance(header, Tag):
+        return []
+
+    headers = [cell.get_text(" ", strip=True).upper() for cell in header.find_all(["th", "td"])]
+    try:
+        name_index = next(i for i, label in enumerate(headers) if "PLAYER" in label)
+        age_index = headers.index("AGE")
+        cap_index = headers.index("CAP HIT")
+        expires_index = headers.index("EXPIRES")
+    except (StopIteration, ValueError):
+        raise RuntimeError("Could not identify columns in the CapWages active-player table.")
+
+    players: list[list] = []
+    for row in table.select("tbody tr"):
+        cells = row.find_all(["th", "td"])
+        required = max(name_index, age_index, cap_index, expires_index)
+        if len(cells) <= required:
+            continue
+
+        name_link = cells[name_index].find("a")
+        name = (name_link or cells[name_index]).get_text(" ", strip=True)
+        age_text = cells[age_index].get_text(" ", strip=True)
+        cap_text = cells[cap_index].get_text(" ", strip=True)
+        expires_text = cells[expires_index].get_text(" ", strip=True)
+
+        if not name or not age_text or not cap_text or not expires_text:
+            continue
+
+        normalized = [""] * 30
+        normalized[COL_NAME] = name
+        normalized[COL_AGE] = age_text
+        normalized[COL_CAP_HIT] = str(round(float(cap_text.replace("$", "").replace(",", "")) / CAP_HIT_UNIT))
+        normalized[COL_EXPIRATION_YEAR] = expires_text
+        players.append(normalized)
+
+    return players
 
 
 def fetch_active_players(url: str | None = None) -> None:
@@ -68,6 +118,12 @@ def fetch_active_players(url: str | None = None) -> None:
         url or settings.capwages_url, headers=headers, timeout=settings.request_timeout_seconds
     )
     response.raise_for_status()
+
+    if not response.text:
+        raise RuntimeError(
+            f"CapWages returned an empty response (HTTP {response.status_code}). "
+            "The site may be blocking automated or non-browser requests."
+        )
 
     players = parse_players_array(response.text)
 
